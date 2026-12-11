@@ -15,6 +15,20 @@ pub(crate) struct BlockWriter {
     insert: InsertFormatted,
     buf: BytesMut,
     sent_rows: Saturating<usize>,
+    column_list: Option<ColumnList>,
+}
+
+/// Names the inserted columns in the `INSERT` statement.
+///
+/// Without a column list, ClickHouse expects the table's ordinary and `DEFAULT` columns. It skips
+/// `EPHEMERAL` columns, so their values are dropped, and the Native format drops any other block
+/// column it does not expect while `input_format_skip_unknown_fields` is on (the default). Naming
+/// the columns makes ClickHouse accept `EPHEMERAL` columns and reject unknown ones.
+struct ColumnList {
+    /// `INSERT INTO <table>`, completed with the column list and format on the first block.
+    sql_prefix: String,
+    /// The column names of the first block; every later block must have the same ones.
+    names: Option<Vec<String>>,
 }
 
 impl BlockWriter {
@@ -23,7 +37,68 @@ impl BlockWriter {
             insert,
             buf: BytesMut::with_capacity(BUFFER_SIZE),
             sent_rows: Saturating(0),
+            column_list: None,
         }
+    }
+
+    /// Creates a writer that sends `<sql_prefix> (<columns of the first block>) FORMAT Native`.
+    pub(crate) fn with_column_list(insert: InsertFormatted, sql_prefix: String) -> Self {
+        Self {
+            column_list: Some(ColumnList {
+                sql_prefix,
+                names: None,
+            }),
+            ..Self::new(insert)
+        }
+    }
+
+    fn check_columns(&mut self, block: &Block) -> Result<(), Error> {
+        let Some(column_list) = &mut self.column_list else {
+            return Ok(());
+        };
+
+        let names = block
+            .columns
+            .iter()
+            .map(|column| {
+                column.name.as_str().ok_or_else(|| {
+                    Error::Other("cannot name a column whose name is not valid UTF-8".into())
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        match &column_list.names {
+            Some(expected) => {
+                if !expected
+                    .iter()
+                    .map(String::as_str)
+                    .eq(names.iter().copied())
+                {
+                    return Err(Error::Other(
+                        format!(
+                            "block columns {names:?} differ from the columns of the first block {expected:?}"
+                        )
+                        .into(),
+                    ));
+                }
+            }
+            None => {
+                let mut sql = column_list.sql_prefix.clone();
+                sql.push_str(" (");
+                for (index, name) in names.iter().enumerate() {
+                    if index > 0 {
+                        sql.push_str(", ");
+                    }
+                    crate::sql::escape::identifier(name, &mut sql)
+                        .map_err(|err| Error::Other(err.into()))?;
+                }
+                sql.push_str(") FORMAT Native");
+                self.insert.set_sql(sql)?;
+                column_list.names = Some(names.into_iter().map(str::to_owned).collect());
+            }
+        }
+
+        Ok(())
     }
 
     pub(crate) fn insert_mut(&mut self) -> &mut InsertFormatted {
@@ -43,6 +118,9 @@ impl BlockWriter {
         if block.num_rows() == 0 {
             return Err(Error::Other("attempting to write an empty block".into()));
         }
+
+        // Before anything is sent for this block, so a mismatch leaves the stream intact.
+        self.check_columns(block)?;
 
         // If canceled while writing a block, we have no way to recover.
         // We have to abort the request instead.

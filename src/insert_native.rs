@@ -7,7 +7,12 @@ use crate::native::writer::BlockWriter;
 use crate::{Client, sql};
 use std::time::Duration;
 
-/// Executes an `INSERT ... FORMAT Native` statement.
+/// Executes an `INSERT INTO <table> (<columns>) FORMAT Native` statement.
+///
+/// For [`Client::insert_native`], the column list comes from the first block written, so
+/// ClickHouse fills `EPHEMERAL` columns and rejects columns the table cannot accept instead of
+/// dropping them. Every later block must have the same columns in the same order.
+/// [`Client::insert_native_unescaped`] sends `INSERT INTO <raw table> FORMAT Native` as given.
 ///
 /// The [`InsertNative::end`] must be called to finalize the `INSERT`.
 /// Otherwise, the whole `INSERT` will be aborted.
@@ -26,11 +31,20 @@ impl InsertNative {
             sql.push_str(table_name);
         }
 
+        let sql_prefix = sql.clone();
         sql.push_str(" FORMAT Native");
+        let insert = InsertFormatted::new(client, sql, Some(table_name));
 
-        Self {
-            writer: BlockWriter::new(InsertFormatted::new(client, sql, Some(table_name))),
-        }
+        // An escaped table name gets the first block's column list, which replaces this SQL
+        // before the request starts; see `BlockWriter::with_column_list`. A raw table expression
+        // may already carry its own column list or clauses, so it is sent as given.
+        let writer = if escape {
+            BlockWriter::with_column_list(insert, sql_prefix)
+        } else {
+            BlockWriter::new(insert)
+        };
+
+        Self { writer }
     }
 
     /// Sets timeouts for different operations.
@@ -122,6 +136,10 @@ impl InsertNative {
     ///
     /// A block may be split across several bounded writes. There is no way to resynchronize the stream
     /// once a block has been partially sent. Resuming a write would corrupt the stream.
+    ///
+    /// For an insert that names its columns, a block whose column names or order differ from the
+    /// first block's is rejected before any of it is sent. The insert stays usable: later blocks
+    /// can still be written and [`InsertNative::end`] still commits the earlier ones.
     pub async fn write(&mut self, block: &Block) -> crate::Result<()> {
         self.writer.write(block).await
     }
