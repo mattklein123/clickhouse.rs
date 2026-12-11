@@ -631,6 +631,8 @@ impl Client {
         insert_native::InsertNative::new(self, table_name, true)
     }
 
+    /// Like [`Client::insert_native`], but the table expression is sent as given and the insert
+    /// does not name its columns, so the expression may carry its own column list or clauses.
     pub fn insert_native_unescaped(&self, raw_table_name: &str) -> insert_native::InsertNative {
         insert_native::InsertNative::new(self, raw_table_name, false)
     }

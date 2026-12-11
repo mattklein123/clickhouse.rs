@@ -397,3 +397,103 @@ async fn mixed_types(num_rows: u64) {
         panic!("unexpected value {res:?}");
     }
 }
+
+async fn create_bucketed_table(client: &clickhouse::Client) {
+    client
+        .query(
+            "CREATE TEMPORARY TABLE bucketed(
+                input_time UInt32 EPHEMERAL,
+                time UInt32 DEFAULT intDiv(input_time, 300) * 300,
+                v UInt32,
+            )",
+        )
+        .execute()
+        .await
+        .unwrap();
+}
+
+fn bucketed_block(columns: &[&str], input_time: u32, v: u32) -> clickhouse::native::Block {
+    let mut builder = BlockBuilder::new();
+    for &column in columns {
+        let value = if column == "v" { v } else { input_time };
+        builder.upsert_column(column).unwrap().add(value).unwrap();
+    }
+    builder.build().unwrap()
+}
+
+#[tokio::test]
+async fn names_columns_so_ephemeral_inputs_reach_defaults() {
+    let client = get_client_with_session();
+    create_bucketed_table(&client).await;
+
+    let mut insert = client.insert_native("bucketed");
+    insert
+        .write(&bucketed_block(&["input_time", "v"], 1_000, 1))
+        .await
+        .unwrap();
+    insert
+        .write(&bucketed_block(&["input_time", "v"], 1_299, 2))
+        .await
+        .unwrap();
+    insert.end().await.unwrap();
+
+    let rows = client
+        .query("SELECT time FROM bucketed ORDER BY v")
+        .fetch_all::<u32>()
+        .await
+        .unwrap();
+    assert_eq!(rows, [900, 1_200]);
+}
+
+#[tokio::test]
+async fn rejects_a_block_column_the_table_does_not_have() {
+    let client = get_client_with_session();
+    create_bucketed_table(&client).await;
+
+    let mut insert = client.insert_native("bucketed");
+    let result = match insert
+        .write(&bucketed_block(&["typo", "v"], 1_000, 1))
+        .await
+    {
+        Ok(()) => insert.end().await,
+        Err(err) => Err(err),
+    };
+    let err = result.expect_err("an unknown column must fail the insert");
+    assert!(err.to_string().contains("typo"), "unexpected error: {err}");
+
+    let count = client
+        .query("SELECT count() FROM bucketed")
+        .fetch_one::<u64>()
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[tokio::test]
+async fn rejects_a_later_block_with_different_columns() {
+    let client = get_client_with_session();
+    create_bucketed_table(&client).await;
+
+    let mut insert = client.insert_native("bucketed");
+    insert
+        .write(&bucketed_block(&["input_time", "v"], 1_000, 1))
+        .await
+        .unwrap();
+    let err = insert
+        .write(&bucketed_block(&["v"], 1_000, 2))
+        .await
+        .expect_err("a block with different columns must be rejected");
+    assert!(
+        err.to_string()
+            .contains("differ from the columns of the first block"),
+        "unexpected error: {err}"
+    );
+    // The rejected block sent nothing, so the insert still commits the first block.
+    insert.end().await.unwrap();
+    let rows = client
+        .query("SELECT time, v FROM bucketed")
+        .fetch_all::<(u32, u32)>()
+        .await
+        .unwrap();
+    assert_eq!(rows, [(900, 1)]);
+}

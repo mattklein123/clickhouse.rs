@@ -149,3 +149,60 @@ async fn verify_native_wire(compression: Compression, owned: bool) {
     );
     assert!(request.body().len() < expected.len() / 10);
 }
+
+fn query_param(request: &hyper::Request<Bytes>) -> String {
+    url::form_urlencoded::parse(request.uri().query().unwrap().as_bytes())
+        .find(|(key, _)| key == "query")
+        .map(|(_, value)| value.into_owned())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn names_columns_from_the_first_block() {
+    let mock = Mock::new();
+    let recorded = mock.add(handlers::record_request());
+    let client = Client::default().with_url(mock.real_url());
+
+    let mut builder = BlockBuilder::new();
+    builder.upsert_column("plain").unwrap().add(1u32).unwrap();
+    builder
+        .upsert_column("nested.field")
+        .unwrap()
+        .add(2u32)
+        .unwrap();
+    builder
+        .upsert_column("odd`name")
+        .unwrap()
+        .add(3u32)
+        .unwrap();
+    let block = builder.build().unwrap();
+
+    let mut insert = client.insert_native("db.table");
+    insert.write(&block).await.unwrap();
+    insert.end().await.unwrap();
+
+    assert_eq!(
+        query_param(&recorded.request().await),
+        "INSERT INTO `db.table` (`plain`, `nested.field`, `odd\\`name`) FORMAT Native"
+    );
+}
+
+#[tokio::test]
+async fn unescaped_table_expressions_are_sent_as_given() {
+    let mock = Mock::new();
+    let recorded = mock.add(handlers::record_request());
+    let client = Client::default().with_url(mock.real_url());
+
+    let mut builder = BlockBuilder::new();
+    builder.upsert_column("a").unwrap().add(1u32).unwrap();
+    let block = builder.build().unwrap();
+
+    let mut insert = client.insert_native_unescaped("t (a)");
+    insert.write(&block).await.unwrap();
+    insert.end().await.unwrap();
+
+    assert_eq!(
+        query_param(&recorded.request().await),
+        "INSERT INTO t (a) FORMAT Native"
+    );
+}

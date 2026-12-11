@@ -303,6 +303,19 @@ impl InsertFormatted {
         self.state.expect_client_mut()
     }
 
+    /// Replaces the SQL of an insert whose request has not started yet.
+    pub(crate) fn set_sql(&mut self, new_sql: String) -> Result<()> {
+        match &mut self.state {
+            InsertState::NotStarted { sql, .. } => {
+                *sql = new_sql;
+                Ok(())
+            }
+            _ => Err(Error::Other(
+                "cannot change the SQL of an insert that has already started".into(),
+            )),
+        }
+    }
+
     pub(crate) fn set_timeouts(
         &mut self,
         send_timeout: Option<Duration>,
